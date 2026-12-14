@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/**
+ * @deprecated This interface is deprecated along with the legacy `MetricExporter`.
+ * Please migrate to community-maintained OTLP exporters.
+ */
 export interface ExporterOptions {
   /**
    * Google Cloud Platform project ID where your metrics will be stored.
@@ -36,12 +40,38 @@ export interface ExporterOptions {
    */
   credentials?: Credentials;
   /**
-   * Prefix for metric overrides the OpenTelemetry prefix
-   * of a stackdriver metric. Optional
+   * Prefix prepended to OpenTelemetry metric names when writing to Cloud Monitoring. See
+   * https://cloud.google.com/monitoring/custom-metrics#identifier for more details.
+   *
+   * Optional, default is `workload.googleapis.com`.
    */
   prefix?: string;
+  /**
+   * The api endpoint of the cloud monitoring service. Defaults to
+   * monitoring.googleapis.com:443.
+   */
+  apiEndpoint?: string;
+  /**
+   * Disable calling CreateMetricDescriptor before sending time series to Cloud Monitoring.
+   * Metric descriptors will be
+   * {@link https://cloud.google.com/monitoring/custom-metrics/creating-metrics#auto-creation | auto-created}
+   * if needed, but may be missing descriptions. This can prevent hitting a rate limit in
+   * Cloud Monitoring when a large number of clients are all started up at the same time.
+   */
+  disableCreateMetricDescriptors?: boolean;
+  /**
+   * Add a custom user agent and version strings to all monitoring exports
+   */
+  userAgent?: {
+    product: string;
+    version: string;
+  };
 }
 
+/**
+ * @deprecated This interface is deprecated along with the legacy `MetricExporter`.
+ * Please migrate to community-maintained OTLP exporters.
+ */
 export interface Credentials {
   client_email?: string;
   private_key?: string;

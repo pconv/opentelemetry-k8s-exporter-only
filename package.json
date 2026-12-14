@@ -1,20 +1,17 @@
 {
   "name": "@google-cloud/opentelemetry-cloud-monitoring-exporter",
-  "version": "0.13.0",
+  "version": "0.22.0-pconv.1",
   "description": "OpenTelemetry Google Cloud Monitoring Exporter allows the user to send collected metrics to Google Cloud Monitoring.",
   "main": "build/src/index.js",
   "types": "build/src/index.d.ts",
-  "repository": "GoogleCloudPlatform/opentelemetry-operations-js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pconv/opentelemetry-k8s-exporter-only.git"
+  },
   "scripts": {
-    "codecov": "nyc report --reporter=json && codecov -f coverage/*.json -p ../../",
-    "lint": "gts lint",
-    "clean": "gts clean",
-    "precompile": "node ../../scripts/version-update.js",
     "compile": "tsc",
-    "prepare": "npm run compile",
-    "test": "nyc ts-mocha -p tsconfig.json 'test/**/*.test.ts'",
-    "fix": "gts fix",
-    "pretest": "npm run compile"
+    "prepack": "npm run compile",
+    "test": "npm run compile && node --test test/*.test.cjs"
   },
   "keywords": [
     "opentelemetry",
@@ -25,49 +22,34 @@
   "author": "Google Inc.",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=10"
+    "node": ">=18"
   },
   "files": [
     "build/src/**/*.js",
     "build/src/**/*.d.ts",
-    "doc",
     "LICENSE",
     "README.md"
   ],
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://wombat-dressing-room.appspot.com"
-  },
   "devDependencies": {
-    "@opentelemetry/api": "1.4.1",
-    "@opentelemetry/api-metrics": "0.26.0",
-    "@opentelemetry/core": "1.0.0",
-    "@opentelemetry/resources": "1.0.0",
-    "@opentelemetry/sdk-metrics-base": "0.26.0",
-    "@types/mocha": "10.0.1",
-    "@types/nock": "11.1.0",
-    "@types/node": "20.3.3",
-    "@types/sinon": "10.0.15",
-    "codecov": "3.8.3",
-    "gts": "3.1.1",
-    "mocha": "10.2.0",
-    "nock": "13.3.1",
-    "nyc": "15.1.0",
-    "rimraf": "5.0.1",
-    "sinon": "15.2.0",
-    "ts-mocha": "10.0.0",
-    "typescript": "5.1.6"
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/core": "2.12.1",
+    "@opentelemetry/resources": "2.12.1",
+    "@opentelemetry/sdk-metrics": "2.12.1",
+    "@types/node": "18.19.130",
+    "gts": "6.0.2",
+    "typescript": "5.0.4",
+    "google-auth-library": "10.5.0"
   },
   "dependencies": {
-    "@google-cloud/opentelemetry-resource-util": "1.1.0",
-    "@opentelemetry/semantic-conventions": "1.0.0",
-    "google-auth-library": "^8.9.0",
-    "googleapis": "^120.0.0"
+    "@google-cloud/opentelemetry-resource-util": "^3.1.0",
+    "@google-cloud/precise-date": "^4.0.0",
+    "google-auth-library": "^10.0.0",
+    "googleapis": "^173.0.0"
   },
   "peerDependencies": {
-    "@opentelemetry/api": "^1.0.0",
-    "@opentelemetry/core": "^1.0.0",
-    "@opentelemetry/resources": "^1.0.0",
-    "@opentelemetry/sdk-metrics-base": "^0.26.0"
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/core": "^2.0.0",
+    "@opentelemetry/resources": "^2.0.0",
+    "@opentelemetry/sdk-metrics": "^2.0.0"
   }
 }
