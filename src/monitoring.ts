@@ -13,56 +13,79 @@
 // limitations under the License.
 
 import {
-  MetricExporter as IMetricExporter,
-  MetricRecord,
-  MetricDescriptor as OTMetricDescriptor,
-} from '@opentelemetry/sdk-metrics-base';
-import {ExportResult, ExportResultCode, VERSION} from '@opentelemetry/core';
+  PushMetricExporter,
+  ResourceMetrics,
+  MetricData,
+} from '@opentelemetry/sdk-metrics';
+import {ExportResult, ExportResultCode} from '@opentelemetry/core';
+
 import {ExporterOptions} from './external-types';
 import {GoogleAuth, JWT} from 'google-auth-library';
-import {google} from 'googleapis';
+// Import directly from this module instead of googleapis to improve bundler tree shaking
+import {monitoring} from 'googleapis/build/src/apis/monitoring';
+import type {monitoring_v3} from 'googleapis';
 import {transformMetricDescriptor, createTimeSeries} from './transform';
-import {TimeSeries} from './types';
-import {partitionList} from './utils';
+import {MetricDescriptor, TimeSeries} from './types';
+import {mountProjectIdPath, partitionList} from './utils';
 import {diag} from '@opentelemetry/api';
+import {mapOtelResourceToMonitoredResource} from '@google-cloud/opentelemetry-resource-util';
+
+import {VERSION, OT_VERSION} from './version';
 
 // Stackdriver Monitoring v3 only accepts up to 200 TimeSeries per
 // CreateTimeSeries call.
 const MAX_BATCH_EXPORT_SIZE = 200;
 
-const OT_USER_AGENT = {
-  product: 'opentelemetry-js',
-  version: VERSION,
-};
+const OT_USER_AGENTS = [
+  {
+    product: 'opentelemetry-js',
+    version: OT_VERSION,
+  },
+  {
+    product: 'google-cloud-metric-exporter',
+    version: VERSION,
+  },
+];
 const OT_REQUEST_HEADER = {
-  'x-opentelemetry-outgoing-request': 0x1,
+  'x-opentelemetry-outgoing-request': '0x1',
 };
-google.options({headers: OT_REQUEST_HEADER});
 
 /**
  * Format and sends metrics information to Google Cloud Monitoring.
+ * @deprecated This exporter is deprecated and will be archived after October 30th, 2026.
+ * Please use native OpenTelemetry Protocol (OTLP) endpoints via the Telemetry API and the
+ * community-maintained OTLP exporters instead (e.g., `@opentelemetry/exporter-metrics-otlp-http`
+ * or `@opentelemetry/exporter-metrics-otlp-grpc`).
+ * See the {@link https://github.com/GoogleCloudPlatform/opentelemetry-operations-js/blob/main/MIGRATION.md | Migration Guide}
+ * and {@link https://docs.cloud.google.com/stackdriver/docs/reference/telemetry/overview | Telemetry API documentation}
+ * for more information.
  */
-export class MetricExporter implements IMetricExporter {
+export class MetricExporter implements PushMetricExporter {
   private _projectId: string | void | Promise<string | void>;
   private readonly _metricPrefix: string;
-  private readonly _displayNamePrefix: string;
   private readonly _auth: GoogleAuth;
-  private readonly _startTime = new Date().toISOString();
+  private readonly _disableCreateMetricDescriptors: boolean;
 
-  static readonly DEFAULT_DISPLAY_NAME_PREFIX: string = 'OpenTelemetry';
-  static readonly CUSTOM_OPENTELEMETRY_DOMAIN: string =
-    'custom.googleapis.com/opentelemetry';
+  static readonly DEFAULT_METRIC_PREFIX: string = 'workload.googleapis.com';
 
-  private registeredMetricDescriptors: Map<string, OTMetricDescriptor> =
-    new Map();
+  /**
+   * Set of OTel metric names that have already had their metric descriptors successfully
+   * created
+   */
+  private createdMetricDescriptors: Set<string> = new Set();
 
-  private static readonly _monitoring = google.monitoring('v3');
+  private _monitoring: monitoring_v3.Monitoring;
 
   constructor(options: ExporterOptions = {}) {
-    this._metricPrefix =
-      options.prefix || MetricExporter.CUSTOM_OPENTELEMETRY_DOMAIN;
-    this._displayNamePrefix =
-      options.prefix || MetricExporter.DEFAULT_DISPLAY_NAME_PREFIX;
+    process.emitWarning(
+      'Google Cloud OpenTelemetry Monitoring exporter for Node.js is deprecated and will be archived after October 30th, 2026. Please migrate to the OpenTelemetry OTLP exporters. For migration details, see https://github.com/GoogleCloudPlatform/opentelemetry-operations-js/blob/main/MIGRATION.md',
+      'DeprecationWarning',
+      'DEP_GCP_OTEL_MONITORING_EXPORTER',
+      MetricExporter,
+    );
+    this._metricPrefix = options.prefix ?? MetricExporter.DEFAULT_METRIC_PREFIX;
+    this._disableCreateMetricDescriptors =
+      !!options.disableCreateMetricDescriptors;
 
     this._auth = new GoogleAuth({
       credentials: options.credentials,
@@ -70,6 +93,16 @@ export class MetricExporter implements IMetricExporter {
       keyFilename: options.keyFilename,
       projectId: options.projectId,
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    });
+
+    this._monitoring = monitoring({
+      version: 'v3',
+      rootUrl:
+        'https://' + (options.apiEndpoint || 'monitoring.googleapis.com:443'),
+      headers: OT_REQUEST_HEADER,
+      userAgentDirectives: OT_USER_AGENTS.concat(
+        options.userAgent ? [options.userAgent] : [],
+      ),
     });
 
     // Start this async process as early as possible. It will be
@@ -80,32 +113,36 @@ export class MetricExporter implements IMetricExporter {
   }
 
   /**
-   * Implementation for {@link IMetricExporter.export}.
+   * Implementation for {@link PushMetricExporter.export}.
    * Calls the async wrapper method {@link _exportAsync} and
    * assures no rejected promises bubble up to the caller.
    *
    * @param metrics Metrics to be sent to the Google Cloud Monitoring backend
-   * @param cb result callback to be called on finish
+   * @param resultCallback result callback to be called on finish
    */
-  export(metrics: MetricRecord[], cb: (result: ExportResult) => void): void {
-    this._exportAsync(metrics)
-      .then(cb)
-      .catch(err => {
-        diag.error(err.message);
-        return cb({code: ExportResultCode.FAILED, error: err});
-      });
+  export(
+    metrics: ResourceMetrics,
+    resultCallback: (result: ExportResult) => void,
+  ): void {
+    this._exportAsync(metrics).then(resultCallback, err => {
+      diag.error(err.message);
+      resultCallback({code: ExportResultCode.FAILED, error: err});
+    });
   }
 
   async shutdown(): Promise<void> {}
+  async forceFlush(): Promise<void> {}
 
   /**
    * Asnyc wrapper for the {@link export} implementation.
    * Writes the current values of all exported {@link MetricRecord}s
    * to the Google Cloud Monitoring backend.
    *
-   * @param metrics Metrics to be sent to the Google Cloud Monitoring backend
+   * @param resourceMetrics Metrics to be sent to the Google Cloud Monitoring backend
    */
-  private async _exportAsync(metrics: MetricRecord[]): Promise<ExportResult> {
+  private async _exportAsync(
+    resourceMetrics: ResourceMetrics,
+  ): Promise<ExportResult> {
     if (this._projectId instanceof Promise) {
       this._projectId = await this._projectId;
     }
@@ -117,20 +154,23 @@ export class MetricExporter implements IMetricExporter {
     }
 
     diag.debug('Google Cloud Monitoring export');
+    const resource = mapOtelResourceToMonitoredResource(
+      resourceMetrics.resource,
+    );
+    if (resource.type === 'k8s_container') {
+      resource.labels.project_id = this._projectId;
+    }
     const timeSeries: TimeSeries[] = [];
-    for (const metric of metrics) {
-      const isRegistered = await this._registerMetricDescriptor(
-        metric.descriptor
-      );
-      if (isRegistered) {
-        timeSeries.push(
-          createTimeSeries(
-            metric,
-            this._metricPrefix,
-            this._startTime,
-            this._projectId
-          )
-        );
+    for (const scopeMetric of resourceMetrics.scopeMetrics) {
+      for (const metric of scopeMetric.metrics) {
+        const isRegistered =
+          this._disableCreateMetricDescriptors ||
+          (await this._registerMetricDescriptor(metric));
+        if (isRegistered) {
+          timeSeries.push(
+            ...createTimeSeries(metric, resource, this._metricPrefix),
+          );
+        }
       }
     }
 
@@ -139,7 +179,7 @@ export class MetricExporter implements IMetricExporter {
     };
     for (const batchedTimeSeries of partitionList(
       timeSeries,
-      MAX_BATCH_EXPORT_SIZE
+      MAX_BATCH_EXPORT_SIZE,
     )) {
       try {
         await this._sendTimeSeries(batchedTimeSeries);
@@ -159,71 +199,83 @@ export class MetricExporter implements IMetricExporter {
   /**
    * Returns true if the given metricDescriptor is successfully registered to
    * Google Cloud Monitoring, or the exact same metric has already been
-   * registered. Returns false otherwise.
-   * @param metricDescriptor The OpenTelemetry MetricDescriptor.
+   * registered. Returns false otherwise and should be skipped.
+   *
+   * @param metric The OpenTelemetry MetricData.
    */
   private async _registerMetricDescriptor(
-    metricDescriptor: OTMetricDescriptor
-  ) {
-    const existingMetricDescriptor = this.registeredMetricDescriptors.get(
-      metricDescriptor.name
+    metric: MetricData,
+  ): Promise<boolean> {
+    const isDescriptorCreated = this.createdMetricDescriptors.has(
+      metric.descriptor.name,
     );
 
-    if (existingMetricDescriptor) {
-      if (existingMetricDescriptor === metricDescriptor) {
-        // Ignore metricDescriptor that are already registered.
-        return true;
-      } else {
-        diag.warn(
-          `A different metric with the same name is already registered: ${existingMetricDescriptor}`
-        );
-        return false;
-      }
+    if (isDescriptorCreated) {
+      return true;
     }
-    const isRegistered = await this._createMetricDescriptor(metricDescriptor)
-      .then(() => {
-        this.registeredMetricDescriptors.set(
-          metricDescriptor.name,
-          metricDescriptor
-        );
-        return true;
-      })
-      .catch(err => {
-        diag.error(err);
-        return false;
-      });
-    return isRegistered;
+
+    const res = await this._createMetricDescriptorIfNeeded(metric);
+    if (res) {
+      this.createdMetricDescriptors.add(metric.descriptor.name);
+      return true;
+    }
+    return false;
   }
 
   /**
-   * Creates a new metric descriptor.
-   * @param metricDescriptor The OpenTelemetry MetricDescriptor.
+   * Returns true if a descriptor already exists within the requested GCP project id;
+   * @param descriptor The metric descriptor to check
+   * @param projectIdPath The GCP project id path
+   * @param authClient The authenticated client which will be used to make the request
+   * @returns {boolean}
    */
-  private async _createMetricDescriptor(metricDescriptor: OTMetricDescriptor) {
-    const authClient = await this._authorize();
-    const descriptor = transformMetricDescriptor(
-      metricDescriptor,
-      this._metricPrefix,
-      this._displayNamePrefix
-    );
+  private async _checkIfDescriptorExists(
+    descriptor: MetricDescriptor,
+    projectIdPath: string,
+    authClient: JWT,
+  ) {
     try {
-      return new Promise<void>((resolve, reject) => {
-        MetricExporter._monitoring.projects.metricDescriptors.create(
-          {
-            name: `projects/${this._projectId}`,
-            requestBody: descriptor,
-            auth: authClient,
-          },
-          {headers: OT_REQUEST_HEADER, userAgentDirectives: [OT_USER_AGENT]},
-          (err: Error | null) => {
-            diag.debug('sent metric descriptor', descriptor);
-            err ? reject(err) : resolve();
-          }
-        );
+      await this._monitoring.projects.metricDescriptors.get({
+        name: `${projectIdPath}/metricDescriptors/${descriptor.type}`,
+        auth: authClient,
       });
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  /**
+   * Calls CreateMetricDescriptor in the GCM API for the given InstrumentDescriptor if needed
+   * @param metric The OpenTelemetry MetricData.
+   * @returns whether or not the descriptor was successfully created
+   */
+  private async _createMetricDescriptorIfNeeded(
+    metric: MetricData,
+  ): Promise<boolean> {
+    const authClient = await this._authorize();
+    const descriptor = transformMetricDescriptor(metric, this._metricPrefix);
+    const projectIdPath = mountProjectIdPath(this._projectId as string);
+
+    try {
+      const descriptorExists = await this._checkIfDescriptorExists(
+        descriptor,
+        projectIdPath,
+        authClient,
+      );
+      if (!descriptorExists) {
+        await this._monitoring.projects.metricDescriptors.create({
+          name: projectIdPath,
+          requestBody: descriptor,
+          auth: authClient,
+        });
+        diag.debug('sent metric descriptor', descriptor);
+      }
+      return true;
     } catch (e) {
       const err = asError(e);
-      diag.error('MetricExporter: Failed to write data: %s', err.message);
+      diag.error('Failed to create metric descriptor: %s', err.message);
+      return false;
     }
   }
 
@@ -232,22 +284,13 @@ export class MetricExporter implements IMetricExporter {
       return Promise.resolve();
     }
 
-    return this._authorize().then(authClient => {
-      return new Promise<void>((resolve, reject) => {
-        MetricExporter._monitoring.projects.timeSeries.create(
-          {
-            name: `projects/${this._projectId}`,
-            requestBody: {timeSeries},
-            auth: authClient,
-          },
-          {headers: OT_REQUEST_HEADER, userAgentDirectives: [OT_USER_AGENT]},
-          (err: Error | null) => {
-            diag.debug('sent time series', timeSeries);
-            err ? reject(err) : resolve();
-          }
-        );
-      });
+    const authClient = await this._authorize();
+    await this._monitoring.projects.timeSeries.create({
+      name: mountProjectIdPath(this._projectId as string),
+      requestBody: {timeSeries},
+      auth: authClient,
     });
+    diag.debug('sent time series', timeSeries);
   }
 
   /**
